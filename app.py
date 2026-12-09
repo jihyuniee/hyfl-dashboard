@@ -423,12 +423,18 @@ def merge_manual_attendance(frame, values, students):
     if len(values) < 3 or students.empty:
         return frame
 
-    dates = {}
+    sessions = {}
     for index, header in enumerate(values[1][3:], start=3):
         match = re.fullmatch(r'\s*(\d{1,2})월\s*(\d{1,2})일\s*', header)
         if match and index < len(values[0]) and values[0][index].strip() == '1,3교시':
             month, day = map(int, match.groups())
-            dates[index] = pd.Timestamp(year=2026, month=month, day=day)
+            date = pd.Timestamp(year=2026, month=month, day=day)
+            sessions[index] = [(date, '1교시'), (date, '3교시')]
+        elif re.sub(r'\s+', '', header) == '10월21일~11월6일':
+            sessions[index] = [
+                (date, '1교시') for date in pd.bdate_range('2026-10-21', '2026-11-06')
+            ]
+            sessions[index].append((pd.Timestamp('2026-11-06'), '3교시'))
 
     roster = {normalize_student_id(student): student for student in students.to_dict('records')}
     seen = {
@@ -441,10 +447,10 @@ def merge_manual_attendance(frame, values, students):
         student = roster.get(student_id)
         if not student:
             continue
-        for index, day in dates.items():
+        for index, date_periods in sessions.items():
             if index >= len(row) or row[index].strip() != '1':
                 continue
-            for period in ('1교시', '3교시'):
+            for day, period in date_periods:
                 attendance_key = (day, period, student_id)
                 if attendance_key in seen:
                     continue
