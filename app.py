@@ -418,16 +418,66 @@ def load_live_attendance(key, day):
         raise ValueError('학생목록 조회 실패: 대기 로그를 확인할 수 없습니다.')
     return merge_board_attendance(frame, pending_values, students, day)
 
+def merge_manual_attendance(frame, values, students):
+    """Add dated second-semester manual attendance without replacing QR records."""
+    if len(values) < 3 or students.empty:
+        return frame
+
+    dates = {}
+    for index, header in enumerate(values[1][3:], start=3):
+        match = re.fullmatch(r'\s*(\d{1,2})월\s*(\d{1,2})일\s*', header)
+        if match and index < len(values[0]) and values[0][index].strip() == '1,3교시':
+            month, day = map(int, match.groups())
+            dates[index] = pd.Timestamp(year=2026, month=month, day=day)
+
+    roster = {normalize_student_id(student): student for student in students.to_dict('records')}
+    seen = {
+        (row['날짜'], row['교시'], normalize_student_id(row))
+        for row in frame.to_dict('records')
+    }
+    rows = []
+    for row in values[2:]:
+        student_id = str(safe_int(row[1])) if len(row) > 1 else ''
+        student = roster.get(student_id)
+        if not student:
+            continue
+        for index, day in dates.items():
+            if index >= len(row) or row[index].strip() != '1':
+                continue
+            for period in ('1교시', '3교시'):
+                attendance_key = (day, period, student_id)
+                if attendance_key in seen:
+                    continue
+                seen.add(attendance_key)
+                rows.append([
+                    day.strftime('%Y-%m-%d'), period, '', student['이메일'], '',
+                    student['학년'], student['반'], student['번호'], student['이름'],
+                    '수기 출석',
+                ])
+
+    if not rows:
+        return frame
+    manual = parse_attendance_values([ATTENDANCE_HEADERS + ['출석구분']] + rows)
+    combined = pd.concat([frame, manual], ignore_index=True)
+    combined.attrs.update(frame.attrs)
+    return combined
+
+
 @st.cache_data(ttl=300)
 def load_data(key, ws_name):
     try:
         creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=SCOPES)
-        ws    = gspread.authorize(creds).open_by_key(key).worksheet(ws_name)
+        spreadsheet = gspread.authorize(creds).open_by_key(key)
+        ws = spreadsheet.worksheet(ws_name)
         # 과거 시트에는 우측의 빈 열 제목이 여러 개 남아 있을 수 있다.
         # get_all_records()는 중복된 빈 헤더를 오류로 처리하므로 값 전체를 읽고
         # 제목이 있는 열만 골라 DataFrame을 만든다. 시트 숨김 여부와는 무관하다.
         values = ws.get_all_values()
-        return parse_attendance_values(values)
+        frame = parse_attendance_values(values)
+        if ws_name == '출석기록':
+            manual = spreadsheet.worksheet('수기 출석체크(2학기)').get('A1:N')
+            frame = merge_manual_attendance(frame, manual, load_student_list(key))
+        return frame
     except Exception as e:
         st.error(f"데이터 로드 오류: {type(e).__name__}: {str(e) or '상세 정보 없음'}")
         return pd.DataFrame()
@@ -827,6 +877,11 @@ def render_seat_board():
         if seat_col:
             checkins['좌석'] = seat_source
         checkins['좌석키'] = seat_source.apply(normalize_seat)
+        manual_mask = checkins.get('출석구분', pd.Series('', index=checkins.index)).eq('수기 출석')
+        manual_count = checkins.loc[manual_mask, '학번키'].nunique()
+        if manual_count:
+            st.caption(f'수기 출석 {manual_count}명 · 좌석 정보 없음')
+        checkins = checkins.loc[~manual_mask]
         checked_by_id = {r['학번키']:r for _,r in checkins.iterrows() if r['학번키']}
         checked_by_seat = {r['좌석키']:r for _,r in checkins.iterrows() if r['좌석키']}
 
